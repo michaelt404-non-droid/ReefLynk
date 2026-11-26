@@ -18,6 +18,7 @@ import 'package:reeflynk/services/notification_service.dart';
 import 'package:reeflynk/services/maintenance_scheduler.dart';
 import 'package:reeflynk/theme/app_theme.dart';
 import 'package:reeflynk/screens/reset_password_screen.dart';
+import 'package:reeflynk/screens/tank_cam_screen.dart';
 import 'package:reeflynk/services/purchase_service.dart';
 
 // Global notifier so the recovery event is never missed regardless of when
@@ -163,6 +164,7 @@ class _MainScreenState extends State<MainScreen> {
     const ChartsScreen(),
     const MaintenanceScreen(),
     const LivestockScreen(),
+    if (FeatureFlags.isControllerEnabled) const TankCamScreen(),
     if (FeatureFlags.isLightingEnabled) const LightingScreen(),
     const SettingsScreen(),
   ];
@@ -221,6 +223,12 @@ class _MainScreenState extends State<MainScreen> {
             selectedIcon: Icon(Icons.pets),
             label: 'Livestock',
           ),
+          if (FeatureFlags.isControllerEnabled)
+            NavigationDestination(
+              icon: Icon(Icons.videocam_outlined),
+              selectedIcon: Icon(Icons.videocam),
+              label: 'Tank Cam',
+            ),
           if (FeatureFlags.isLightingEnabled)
             NavigationDestination(
               icon: Icon(Icons.lightbulb_outline),

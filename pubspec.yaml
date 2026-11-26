@@ -50,6 +50,8 @@ dependencies:
   timezone: ^0.10.0
   image_picker: ^1.1.0
   in_app_purchase: ^3.2.0
+  shared_preferences: ^2.5.5
+  gal: ^2.3.3
 
 dev_dependencies:
   flutter_test:
