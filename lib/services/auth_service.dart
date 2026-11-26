@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class AuthService {
@@ -36,7 +37,9 @@ class AuthService {
   Future<void> resetPassword(String email) async {
     await _auth.resetPasswordForEmail(
       email,
-      redirectTo: 'https://reef-lynk-web.vercel.app',
+      // Web finishes the reset itself. In the app, the link must come back to the app:
+      // it holds the one-time PKCE key the reset needs (the website can't finish it).
+      redirectTo: kIsWeb ? 'https://reef-lynk-web.vercel.app' : 'reeflynk://reset-password',
     );
   }
 }

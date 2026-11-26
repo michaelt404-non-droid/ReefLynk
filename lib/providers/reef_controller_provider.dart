@@ -1,23 +1,59 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+/// Local-network link to the reef controller (http://<ip>/data).
+/// The address and the "connect manually" switch are saved on the device, and the
+/// connection is rechecked every 30 s so the status icon follows the controller.
 class ReefControllerProvider with ChangeNotifier {
+  static const _kIp = 'controller_ip';
+  static const _kManual = 'controller_manual';
+  static const _recheck = Duration(seconds: 30);
+
   String? _manualIpAddress;
   String? _activeIpAddress;
   bool _isManuallyConnected = false;
   bool _isConnected = false;
+  Timer? _timer;
+
+  ReefControllerProvider() {
+    _load();
+  }
 
   String? get manualIpAddress => _manualIpAddress;
   String? get activeIpAddress => _activeIpAddress;
   bool get isManuallyConnected => _isManuallyConnected;
   bool get isConnected => _isConnected;
 
+  Future<void> _load() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _manualIpAddress = prefs.getString(_kIp);
+      _isManuallyConnected = prefs.getBool(_kManual) ?? false;
+    } catch (_) {
+      // no saved settings; start disconnected
+    }
+    notifyListeners();
+    startDiscovery();
+  }
+
+  Future<void> _save() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_manualIpAddress == null || _manualIpAddress!.isEmpty) {
+        await prefs.remove(_kIp);
+      } else {
+        await prefs.setString(_kIp, _manualIpAddress!);
+      }
+      await prefs.setBool(_kManual, _isManuallyConnected);
+    } catch (_) {}
+  }
+
   void setManualIpAddress(String? ip) {
     _manualIpAddress = ip;
-    if (ip != null && ip.isNotEmpty) {
-      startDiscovery();
-    }
+    _save();
+    startDiscovery();
     notifyListeners();
   }
 
@@ -28,6 +64,7 @@ class ReefControllerProvider with ChangeNotifier {
 
   void setManuallyConnected(bool value) {
     _isManuallyConnected = value;
+    _save();
     startDiscovery();
     notifyListeners();
   }
@@ -38,44 +75,45 @@ class ReefControllerProvider with ChangeNotifier {
   }
 
   Future<void> startDiscovery() async {
+    _timer?.cancel();
     if (_isManuallyConnected && _manualIpAddress != null && _manualIpAddress!.isNotEmpty) {
-      // Attempt to connect to manual IP
       await _checkManualIp(_manualIpAddress!);
+      _timer = Timer.periodic(_recheck, (_) {
+        final ip = _manualIpAddress;
+        if (ip != null && ip.isNotEmpty) _checkManualIp(ip);
+      });
     } else {
-      // No automatic discovery, so ensure we are in a disconnected state.
       setActiveIpAddress(null);
       setIsConnected(false);
     }
   }
 
   Future<void> _checkManualIp(String ip) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
     try {
-      // Use a longer timeout to give the device time to respond.
-      final request = await HttpClient()
+      final request = await client
           .getUrl(Uri.parse('http://$ip:80/data'))
           .timeout(const Duration(seconds: 5));
-      final response = await request.close();
-
-      if (response.statusCode == 200) {
-        setActiveIpAddress(ip);
-        setIsConnected(true);
-      } else {
-        setActiveIpAddress(null);
-        setIsConnected(false);
-      }
+      final response = await request.close().timeout(const Duration(seconds: 5));
+      await response.drain<void>();
+      final ok = response.statusCode == 200;
+      if (_activeIpAddress != (ok ? ip : null)) setActiveIpAddress(ok ? ip : null);
+      if (_isConnected != ok) setIsConnected(ok);
     } catch (e) {
-      setActiveIpAddress(null);
-      setIsConnected(false);
+      if (_activeIpAddress != null) setActiveIpAddress(null);
+      if (_isConnected) setIsConnected(false);
+    } finally {
+      client.close(force: true);
     }
   }
 
   void stopDiscovery() {
-    // No-op, discovery is now manual
+    _timer?.cancel();
   }
 
   @override
   void dispose() {
-    // Nothing to dispose related to discovery
+    _timer?.cancel();
     super.dispose();
   }
 }

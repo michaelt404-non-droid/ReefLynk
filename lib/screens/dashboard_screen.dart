@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:provider/provider.dart';
 import 'package:reeflynk/config/feature_flags.dart';
+import 'package:reeflynk/providers/reef_controller_provider.dart';
 import 'package:reeflynk/screens/controls_screen.dart';
 import 'package:reeflynk/screens/manual_entry_screen.dart';
 import 'package:reeflynk/screens/settings_screen.dart';
@@ -12,6 +14,9 @@ class DashboardScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final controller = context.watch<ReefControllerProvider>();
+    final online = controller.isConnected;
+    final statusColor = online ? AppColors.success : AppColors.destructive;
 
     return ListView(
       padding: const EdgeInsets.all(24),
@@ -27,12 +32,12 @@ class DashboardScreen extends StatelessWidget {
                     width: 48,
                     height: 48,
                     decoration: BoxDecoration(
-                      color: AppColors.success.withOpacity(0.15),
+                      color: statusColor.withOpacity(0.15),
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Icon(
-                      Icons.wifi,
-                      color: AppColors.success,
+                      online ? Icons.wifi : Icons.wifi_off,
+                      color: statusColor,
                     ),
                   ),
                   const SizedBox(width: 16),
@@ -41,12 +46,16 @@ class DashboardScreen extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Connected',
+                          online ? 'Connected' : 'Not connected',
                           style: theme.textTheme.titleMedium,
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          'Controller: 192.168.1.100',
+                          online
+                              ? 'Controller: ${controller.activeIpAddress}'
+                              : (controller.manualIpAddress?.isNotEmpty ?? false)
+                                  ? 'Trying ${controller.manualIpAddress}…'
+                                  : 'Set the controller IP in Settings',
                           style: theme.textTheme.bodySmall,
                         ),
                       ],
