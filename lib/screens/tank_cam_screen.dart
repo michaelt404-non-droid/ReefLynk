@@ -12,8 +12,10 @@ import 'package:reeflynk/services/tank_cam_service.dart';
 import 'package:reeflynk/theme/app_theme.dart';
 import 'package:reeflynk/widgets/mjpeg_view.dart';
 
-/// Tank camera: live view on the home network, the camera's uploaded snapshots anywhere,
-/// and saving photos / recording video to the phone's Photos library.
+/// Tank camera. The tab shows the camera's uploaded snapshots (no load on the camera). "Watch live"
+/// opens the live view as its own page, which is the only place the camera streams: the stream
+/// starts when the page opens and stops when it closes, the app goes to the background, or after
+/// [LiveViewPage.autoPause] (streaming nonstop heats the ESP32-CAM and its WiFi gets flaky).
 class TankCamScreen extends StatefulWidget {
   const TankCamScreen({super.key});
 
@@ -22,28 +24,14 @@ class TankCamScreen extends StatefulWidget {
 }
 
 class _TankCamScreenState extends State<TankCamScreen> {
-  static const maxRecording = Duration(minutes: 5);
-
   final _service = TankCamService();
-  final _live = MjpegController();
   String? _host;
-  int _tab = 0; // 0 live, 1 snapshots
-  bool _liveOn = false; // only stream while this tab is on screen
 
   // snapshots
   Future<List<TankSnapshot>>? _snaps;
   bool _selecting = false;
   final Set<String> _selected = {}; // snapshot paths
   bool _bulkBusy = false;
-
-  // recording
-  bool _recording = false;
-  bool _finishing = false;
-  DateTime? _recStart;
-  Timer? _recTimer;
-  int _recFrames = 0;
-  int _recW = 0, _recH = 0;
-  bool _recBusy = false;
 
   @override
   void initState() {
@@ -52,20 +40,6 @@ class _TankCamScreenState extends State<TankCamScreen> {
       if (mounted) setState(() => _host = h);
     });
     _snaps = _service.snapshots();
-    _live.addListener(_onLive);
-  }
-
-  @override
-  void dispose() {
-    _live.removeListener(_onLive);
-    _recTimer?.cancel();
-    if (_recording) TankCamRecorder.cancel();
-    _live.removeFrameListener(_onRecordFrame);
-    super.dispose();
-  }
-
-  void _onLive() {
-    if (mounted) setState(() {});
   }
 
   void _toast(String msg, {bool error = false}) {
@@ -86,25 +60,6 @@ class _TankCamScreenState extends State<TankCamScreen> {
   }
 
   String _stamp() => DateFormat('yyyy-MM-dd_HH-mm-ss').format(DateTime.now());
-
-  // ---------------------------------------------------------------- photo
-  Future<void> _savePhoto() async {
-    if (!await _photosAccess()) return;
-    try {
-      Uint8List bytes;
-      try {
-        bytes = await TankCamService.capture(_host!); // full-size fresh photo
-      } catch (_) {
-        final last = _live.latest;
-        if (last == null) rethrow;
-        bytes = last; // fall back to the frame on screen
-      }
-      await Gal.putImageBytes(bytes, name: 'reeflynk_tank_${_stamp()}');
-      _toast('Photo saved to Photos');
-    } catch (e) {
-      _toast('Could not save the photo: $e', error: true);
-    }
-  }
 
   Future<void> _saveSnapshot(TankSnapshot s) async {
     if (!await _photosAccess()) return;
@@ -219,84 +174,6 @@ class _TankCamScreenState extends State<TankCamScreen> {
     if (saved == chosen.length) _endSelecting();
   }
 
-  // ---------------------------------------------------------------- video
-  Future<void> _startRecording() async {
-    final first = _live.latest;
-    if (first == null) {
-      _toast('Wait for the live view to start first.', error: true);
-      return;
-    }
-    if (!await _photosAccess()) return;
-    try {
-      final codec = await ui.instantiateImageCodec(first);
-      final frame = (await codec.getNextFrame()).image;
-      _recW = frame.width;
-      _recH = frame.height;
-      frame.dispose();
-      final dir = await getTemporaryDirectory();
-      final path = '${dir.path}/reeflynk_tank_${_stamp()}.mp4';
-      await TankCamRecorder.start(path, _recW, _recH);
-      _recFrames = 0;
-      _recStart = DateTime.now();
-      _live.addFrameListener(_onRecordFrame);
-      _recTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!mounted) return;
-        if (DateTime.now().difference(_recStart!) >= maxRecording) {
-          _stopRecording();
-        } else {
-          setState(() {});
-        }
-      });
-      setState(() => _recording = true);
-    } catch (e) {
-      _toast('Could not start recording: $e', error: true);
-    }
-  }
-
-  void _onRecordFrame(Uint8List jpg) {
-    if (!_recording || _recBusy) return; // drop a frame rather than queue up
-    _recBusy = true;
-    _addRecordFrame(jpg);
-  }
-
-  Future<void> _addRecordFrame(Uint8List jpg) async {
-    try {
-      await TankCamRecorder.addFrame(jpg);
-      _recFrames++;
-    } catch (_) {
-      // a dropped frame just makes the video slightly choppier
-    } finally {
-      _recBusy = false;
-    }
-  }
-
-  Future<void> _stopRecording() async {
-    if (!_recording || _finishing) return;
-    _recTimer?.cancel();
-    _live.removeFrameListener(_onRecordFrame);
-    setState(() {
-      _recording = false;
-      _finishing = true;
-    });
-    try {
-      if (_recFrames < 2) {
-        await TankCamRecorder.cancel();
-        _toast('Recording too short, nothing saved.', error: true);
-      } else {
-        final path = await TankCamRecorder.finish();
-        await Gal.putVideo(path);
-        try {
-          await File(path).delete();
-        } catch (_) {}
-        _toast('Video saved to Photos');
-      }
-    } catch (e) {
-      _toast('Could not save the video: $e', error: true);
-    } finally {
-      if (mounted) setState(() => _finishing = false);
-    }
-  }
-
   // ---------------------------------------------------------------- camera address
   Future<void> _editHost() async {
     final c = TextEditingController(text: _host);
@@ -324,130 +201,49 @@ class _TankCamScreenState extends State<TankCamScreen> {
     setState(() => _host = host);
   }
 
+  void _watchLive() {
+    final host = _host;
+    if (host == null) return;
+    Navigator.of(context).push(MaterialPageRoute(builder: (_) => LiveViewPage(host: host)));
+  }
+
   // ---------------------------------------------------------------- UI
   @override
   Widget build(BuildContext context) {
-    // live view only works on the home network, and not from the web app (http vs https)
-    final liveSupported = !kIsWeb;
-    final tab = liveSupported ? _tab : 1;
-    // stream only while this tab is visible (the app keeps tabs alive in an IndexedStack)
-    _liveOn = TickerMode.of(context) && tab == 0;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
         Row(
           children: [
-            Expanded(
-              child: SegmentedButton<int>(
-                segments: [
-                  if (liveSupported) const ButtonSegment(value: 0, icon: Icon(Icons.videocam), label: Text('Live')),
-                  const ButtonSegment(value: 1, icon: Icon(Icons.photo_library), label: Text('Snapshots')),
-                ],
-                selected: {tab},
-                onSelectionChanged: _recording ? null : (s) => setState(() => _tab = s.first),
-              ),
-            ),
+            // live view only works on the home network, and not from the web app (http vs https)
+            if (!kIsWeb)
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _host == null ? null : _watchLive,
+                  icon: const Icon(Icons.videocam),
+                  label: const Text('Watch live'),
+                ),
+              )
+            else
+              const Spacer(),
             IconButton(
               tooltip: 'Camera address',
-              onPressed: _recording ? null : _editHost,
+              onPressed: _editHost,
               icon: const Icon(Icons.settings_ethernet),
             ),
           ],
         ),
+        if (!kIsWeb)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text('Live view works on your home WiFi. Snapshots below work anywhere.',
+                style: Theme.of(context).textTheme.bodySmall, textAlign: TextAlign.center),
+          ),
         const SizedBox(height: 16),
-        if (tab == 0) _liveView() else _snapshotView(),
+        _snapshotView(),
       ],
     );
   }
-
-  Widget _liveView() {
-    final host = _host;
-    final theme = Theme.of(context);
-    final status = _live.connected
-        ? 'Live from $host'
-        : (_live.error != null ? 'Can\'t reach $host - live view works on your home WiFi.' : 'Connecting to $host…');
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(12),
-          child: AspectRatio(
-            aspectRatio: 4 / 3,
-            child: Container(
-              color: Colors.black,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  if (host != null && _liveOn)
-                    MjpegView(
-                      uri: TankCamService.streamUri(host),
-                      controller: _live,
-                      placeholder: const Center(child: CircularProgressIndicator()),
-                    ),
-                  if (_recording)
-                    Positioned(
-                      top: 10,
-                      left: 10,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: AppColors.destructive,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          'REC ${_fmt(DateTime.now().difference(_recStart!))} / ${_fmt(maxRecording)}',
-                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 8),
-        Text(status, style: theme.textTheme.bodySmall, textAlign: TextAlign.center),
-        const SizedBox(height: 16),
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: _live.connected && !_finishing ? _savePhoto : null,
-                icon: const Icon(Icons.photo_camera),
-                label: const Text('Save photo'),
-              ),
-            ),
-            const SizedBox(width: 12),
-            if (TankCamRecorder.supported)
-              Expanded(
-                child: FilledButton.icon(
-                  style: _recording ? FilledButton.styleFrom(backgroundColor: AppColors.destructive) : null,
-                  onPressed: _finishing
-                      ? null
-                      : _recording
-                          ? _stopRecording
-                          : (_live.connected ? _startRecording : null),
-                  icon: _finishing
-                      ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                      : Icon(_recording ? Icons.stop : Icons.fiber_manual_record),
-                  label: Text(_finishing ? 'Saving…' : (_recording ? 'Stop & save' : 'Record video')),
-                ),
-              ),
-          ],
-        ),
-        if (!_live.connected && _live.error != null) ...[
-          const SizedBox(height: 12),
-          TextButton(
-            onPressed: () => setState(() => _tab = 1),
-            child: const Text('Away from home? See the latest snapshots'),
-          ),
-        ],
-      ],
-    );
-  }
-
-  static String _fmt(Duration d) =>
-      '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
 
   Widget _snapshotView() {
     final theme = Theme.of(context);
@@ -705,4 +501,368 @@ class _TankCamScreenState extends State<TankCamScreen> {
       ),
     ));
   }
+}
+
+/// Full-screen live view. Streams only while this page is open and the app is in the foreground.
+class LiveViewPage extends StatefulWidget {
+  final String host;
+  const LiveViewPage({super.key, required this.host});
+
+  static const autoPause = Duration(minutes: 10);
+
+  @override
+  State<LiveViewPage> createState() => _LiveViewPageState();
+}
+
+class _LiveViewPageState extends State<LiveViewPage> with WidgetsBindingObserver {
+  static const maxRecording = Duration(minutes: 5);
+
+  final _live = MjpegController();
+  bool _liveOn = true; // false while paused (app in background, or auto-pause)
+  bool _autoPaused = false;
+  int _streamGen = 0; // bump to drop the stream and connect again
+  bool _restarting = false;
+  Timer? _pauseTimer;
+
+  // recording
+  bool _recording = false;
+  bool _finishing = false;
+  DateTime? _recStart;
+  Timer? _recTimer;
+  int _recFrames = 0;
+  int _recW = 0, _recH = 0;
+  bool _recBusy = false;
+
+  String? get _host => widget.host;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _live.addListener(_onLive);
+    _armAutoPause();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _pauseTimer?.cancel();
+    _live.removeListener(_onLive);
+    _recTimer?.cancel();
+    if (_recording) TankCamRecorder.cancel();
+    _live.removeFrameListener(_onRecordFrame);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // stop streaming when the app leaves the screen; pick up again when it comes back
+    final fg = state == AppLifecycleState.resumed;
+    if (!fg && _recording) _stopRecording();
+    if (fg && !_autoPaused) _armAutoPause();
+    setState(() => _liveOn = fg && !_autoPaused);
+  }
+
+  void _armAutoPause() {
+    _pauseTimer?.cancel();
+    _pauseTimer = Timer(LiveViewPage.autoPause, () {
+      if (!mounted) return;
+      if (_recording) {          // don't cut a recording short; check again after it
+        _armAutoPause();
+        return;
+      }
+      setState(() {
+        _autoPaused = true;
+        _liveOn = false;
+      });
+    });
+  }
+
+  void _resume() {
+    setState(() {
+      _autoPaused = false;
+      _liveOn = true;
+      _streamGen++;
+    });
+    _armAutoPause();
+  }
+
+  void _onLive() {
+    if (mounted) setState(() {});
+  }
+
+  void _toast(String msg, {bool error = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(msg),
+      backgroundColor: error ? AppColors.destructive : null,
+    ));
+  }
+
+  Future<bool> _photosAccess() async {
+    try {
+      if (await Gal.hasAccess()) return true;
+      if (await Gal.requestAccess()) return true;
+    } catch (_) {}
+    _toast('ReefLynk needs permission to add to Photos (Settings → ReefLynk → Photos).', error: true);
+    return false;
+  }
+
+  String _stamp() => DateFormat('yyyy-MM-dd_HH-mm-ss').format(DateTime.now());
+
+  // ---------------------------------------------------------------- photo
+  Future<void> _savePhoto() async {
+    if (!await _photosAccess()) return;
+    try {
+      Uint8List bytes;
+      try {
+        bytes = await TankCamService.capture(_host!); // full-size fresh photo
+      } catch (_) {
+        final last = _live.latest;
+        if (last == null) rethrow;
+        bytes = last; // fall back to the frame on screen
+      }
+      await Gal.putImageBytes(bytes, name: 'reeflynk_tank_${_stamp()}');
+      _toast('Photo saved to Photos');
+    } catch (e) {
+      _toast('Could not save the photo: $e', error: true);
+    }
+  }
+
+  // ---------------------------------------------------------------- video
+  Future<void> _startRecording() async {
+    final first = _live.latest;
+    if (first == null) {
+      _toast('Wait for the live view to start first.', error: true);
+      return;
+    }
+    if (!await _photosAccess()) return;
+    try {
+      final codec = await ui.instantiateImageCodec(first);
+      final frame = (await codec.getNextFrame()).image;
+      _recW = frame.width;
+      _recH = frame.height;
+      frame.dispose();
+      final dir = await getTemporaryDirectory();
+      final path = '${dir.path}/reeflynk_tank_${_stamp()}.mp4';
+      await TankCamRecorder.start(path, _recW, _recH);
+      _recFrames = 0;
+      _recStart = DateTime.now();
+      _live.addFrameListener(_onRecordFrame);
+      _recTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        if (DateTime.now().difference(_recStart!) >= maxRecording) {
+          _stopRecording();
+        } else {
+          setState(() {});
+        }
+      });
+      setState(() => _recording = true);
+    } catch (e) {
+      _toast('Could not start recording: $e', error: true);
+    }
+  }
+
+  void _onRecordFrame(Uint8List jpg) {
+    if (!_recording || _recBusy) return; // drop a frame rather than queue up
+    _recBusy = true;
+    _addRecordFrame(jpg);
+  }
+
+  Future<void> _addRecordFrame(Uint8List jpg) async {
+    try {
+      await TankCamRecorder.addFrame(jpg);
+      _recFrames++;
+    } catch (_) {
+      // a dropped frame just makes the video slightly choppier
+    } finally {
+      _recBusy = false;
+    }
+  }
+
+  Future<void> _stopRecording() async {
+    if (!_recording || _finishing) return;
+    _recTimer?.cancel();
+    _live.removeFrameListener(_onRecordFrame);
+    setState(() {
+      _recording = false;
+      _finishing = true;
+    });
+    try {
+      if (_recFrames < 2) {
+        await TankCamRecorder.cancel();
+        _toast('Recording too short, nothing saved.', error: true);
+      } else {
+        final path = await TankCamRecorder.finish();
+        await Gal.putVideo(path);
+        try {
+          await File(path).delete();
+        } catch (_) {}
+        _toast('Video saved to Photos');
+      }
+    } catch (e) {
+      _toast('Could not save the video: $e', error: true);
+    } finally {
+      if (mounted) setState(() => _finishing = false);
+    }
+  }
+
+  // ---------------------------------------------------------------- reconnect / restart
+  void _reconnect() {
+    setState(() {
+      _live.connected = false;
+      _live.error = null;
+      _streamGen++;
+    });
+  }
+
+  Future<void> _restartCamera() async {
+    setState(() => _restarting = true);
+    try {
+      await TankCamService.restart(_host!);
+      _toast('Camera restarting, live view is back in about 15 seconds');
+      await Future.delayed(const Duration(seconds: 12));
+      if (mounted) _reconnect();
+    } catch (e) {
+      _toast("Couldn't reach the camera to restart it. Unplug it for a few seconds instead.", error: true);
+    } finally {
+      if (mounted) setState(() => _restarting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Tank Cam - Live')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [_liveView()],
+      ),
+    );
+  }
+
+  Widget _liveView() {
+    final host = _host;
+    final theme = Theme.of(context);
+    final status = _autoPaused
+        ? 'Paused after ${LiveViewPage.autoPause.inMinutes} minutes'
+        : _live.connected
+        ? 'Live from $host'
+        : (_live.error != null ? 'Can\'t reach $host - live view works on your home WiFi.' : 'Connecting to $host…');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: AspectRatio(
+            aspectRatio: 4 / 3,
+            child: Container(
+              color: Colors.black,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (_autoPaused)
+                    Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Padding(
+                            padding: EdgeInsets.all(12),
+                            child: Text('Live view paused to keep the camera cool',
+                                style: TextStyle(color: Colors.white70), textAlign: TextAlign.center),
+                          ),
+                          FilledButton.icon(onPressed: _resume, icon: const Icon(Icons.play_arrow), label: const Text('Resume')),
+                        ],
+                      ),
+                    ),
+                  if (host != null && _liveOn)
+                    MjpegView(
+                      key: ValueKey(_streamGen),
+                      uri: TankCamService.streamUri(host),
+                      controller: _live,
+                      placeholder: const Center(child: CircularProgressIndicator()),
+                    ),
+                  if (_recording)
+                    Positioned(
+                      top: 10,
+                      left: 10,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: AppColors.destructive,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          'REC ${_fmt(DateTime.now().difference(_recStart!))} / ${_fmt(maxRecording)}',
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(status, style: theme.textTheme.bodySmall, textAlign: TextAlign.center),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _live.connected && !_finishing ? _savePhoto : null,
+                icon: const Icon(Icons.photo_camera),
+                label: const Text('Save photo'),
+              ),
+            ),
+            const SizedBox(width: 12),
+            if (TankCamRecorder.supported)
+              Expanded(
+                child: FilledButton.icon(
+                  style: _recording ? FilledButton.styleFrom(backgroundColor: AppColors.destructive) : null,
+                  onPressed: _finishing
+                      ? null
+                      : _recording
+                          ? _stopRecording
+                          : (_live.connected ? _startRecording : null),
+                  icon: _finishing
+                      ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                      : Icon(_recording ? Icons.stop : Icons.fiber_manual_record),
+                  label: Text(_finishing ? 'Saving…' : (_recording ? 'Stop & save' : 'Record video')),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            TextButton.icon(
+              onPressed: _recording || _autoPaused ? null : _reconnect,
+              icon: const Icon(Icons.refresh),
+              label: const Text('Reconnect'),
+            ),
+            const SizedBox(width: 8),
+            TextButton.icon(
+              onPressed: _recording || _restarting ? null : _restartCamera,
+              icon: _restarting
+                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.restart_alt),
+              label: Text(_restarting ? 'Restarting…' : 'Restart camera'),
+            ),
+          ],
+        ),
+        if (!_live.connected && _live.error != null) ...[
+          const SizedBox(height: 12),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Away from home? See the latest snapshots'),
+          ),
+        ],
+      ],
+    );
+  }
+
+  static String _fmt(Duration d) =>
+      '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
 }

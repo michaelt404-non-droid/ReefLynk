@@ -62,6 +62,19 @@ class TankCamService {
     }
   }
 
+  /// Asks the camera to reboot (it comes back on WiFi in ~15 s).
+  static Future<void> restart(String host) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final req = await client.getUrl(Uri.parse('http://$host/restart')).timeout(const Duration(seconds: 5));
+      final res = await req.close().timeout(const Duration(seconds: 5));
+      await res.drain<void>();
+      if (res.statusCode != 200) throw Exception('camera replied ${res.statusCode}');
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   String? get _uid => _supabase.auth.currentUser?.id;
 
   /// Latest snapshot first, then the hourly ones newest first.
