@@ -163,9 +163,32 @@ class PaywallScreen extends StatelessWidget {
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 11, color: Colors.grey),
             ),
+            const SizedBox(height: 4),
+            // Required for auto-renewable subscriptions (App Review guideline 3.1.2)
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                TextButton(
+                  onPressed: () => _openLegal(context, 'https://jachin.dev/eula'),
+                  child: const Text('Terms of Use', style: TextStyle(fontSize: 12)),
+                ),
+                const Text('·', style: TextStyle(color: Colors.grey)),
+                TextButton(
+                  onPressed: () => _openLegal(context, 'https://jachin.dev/privacy'),
+                  child: const Text('Privacy Policy', style: TextStyle(fontSize: 12)),
+                ),
+              ],
+            ),
           ],
         );
       },
     );
+  }
+
+  static Future<void> _openLegal(BuildContext context, String url) async {
+    final ok = await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+    if (!ok && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not open $url')));
+    }
   }
 }
